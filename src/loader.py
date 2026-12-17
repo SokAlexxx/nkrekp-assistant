@@ -30,7 +30,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
@@ -257,16 +257,20 @@ def extract_act_body(html: str) -> str | None:
     container = find_act_container(html)
     if container is None:
         return None
+    return "\n".join(text for _, text in iter_act_blocks(container) if text)
+
+
+def iter_act_blocks(container) -> Iterator[tuple[Any, str]]:
+    """Абзаци тіла акта: (блок bs4, нормалізований текст). Текст може бути порожнім.
+
+    Спільна основа extract_act_body і чанкера. Змінює container: прибирає не-текстові теги.
+    """
     for tag in container.find_all(_NON_TEXT_TAGS):
         tag.decompose()
-    lines = []
     for block in container.find_all(_BLOCK_TAGS):
         if block.find(_BLOCK_TAGS):  # текст візьмемо з вкладених абзаців
             continue
-        line = _block_text(block)
-        if line:
-            lines.append(line)
-    return "\n".join(lines)
+        yield block, _block_text(block)
 
 
 def text_sha256(html: str) -> str:

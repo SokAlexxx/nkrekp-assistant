@@ -224,3 +224,6 @@ __marimo__/
 
 # Кеш завантажених актів
 data/raw/
+
+# Похідні чанки (src.chunker)
+data/chunks/
