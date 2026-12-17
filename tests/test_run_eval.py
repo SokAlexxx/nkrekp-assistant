@@ -150,6 +150,11 @@ def test_cli_keyword_and_notebooklm(tmp_path):
                     "--chunks-dir", str(chunks_dir), "--notebooklm", str(nlm), "--out", str(out)])
     assert code == 0
     report = out.read_text(encoding="utf-8")
-    assert "| Recall@5 |" in report and "50% (1/2) |" in report
-    assert "| Акт правильний | — | 100% (2/2) |" in report
+    assert "| Recall@5 | 100% (2/2) | — |" in report  # Recall@5 лише для асистента
+    assert "| Точність цитування | — | 50% (1/2) |" in report  # NotebookLM: акт і пункт разом
+    rows = ev.evaluate(ev.load_gold(FIX / "gold_sample.csv"), lambda q, a, k=5: [],
+                       answer=lambda q, a: {"citations": [{"act_id": "A06", "point": "п. 4.5",
+                                                           "quote": "x", "redaction_date": "2026-07-30"}]})
+    full = ev.render_report(rows, "test", ev.load_notebooklm(nlm))
+    assert "| Точність цитування | 50% (1/2) | 50% (1/2) |" in full
     assert "data.rada.gov.ua" in report
