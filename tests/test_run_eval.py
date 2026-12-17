@@ -150,6 +150,29 @@ def test_cli_keyword_and_notebooklm(tmp_path):
                     "--chunks-dir", str(chunks_dir), "--notebooklm", str(nlm), "--out", str(out)])
     assert code == 0
     report = out.read_text(encoding="utf-8")
-    assert "| Recall@5 |" in report and "50% (1/2) |" in report
-    assert "| Акт правильний | — | 100% (2/2) |" in report
+    assert "| Recall@5 | 100% (2/2) | — |" in report  # Recall@5 лише для асистента
+    assert "| Точність цитування | — | 50% (1/2) |" in report  # NotebookLM: акт і пункт разом
+    rows = ev.evaluate(ev.load_gold(FIX / "gold_sample.csv"), lambda q, a, k=5: [],
+                       answer=lambda q, a: {"citations": [{"act_id": "A06", "point": "п. 4.5",
+                                                           "quote": "x", "redaction_date": "2026-07-30"}]})
+    full = ev.render_report(rows, "test", ev.load_notebooklm(nlm))
+    assert "| Точність цитування | 50% (1/2) | 50% (1/2) |" in full
     assert "data.rada.gov.ua" in report
+
+
+def test_index_retriever_maps_role():
+    calls = []
+
+    class FakeIndex:
+        get_client = staticmethod(lambda: "client")
+        get_embed_model = staticmethod(lambda: "embed")
+
+        @staticmethod
+        def search(q, role, k, client=None, embed_model=None):
+            calls.append((q, role, k, client, embed_model))
+            return CHUNKS[:1]
+
+    retrieve = ev.index_retriever(FakeIndex)
+    assert retrieve("питання", "усі", 5) == CHUNKS[:1]
+    retrieve("питання", "трейдер", 5)
+    assert calls == [("питання", None, 5, "client", "embed"), ("питання", "трейдер", 5, "client", "embed")]

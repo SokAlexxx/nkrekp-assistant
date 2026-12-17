@@ -2,12 +2,15 @@
 
 Одна команда дає звіт у Markdown:
     python -m eval.run_eval                      # пошук і відповіді з src.rag (T8)
+    python -m eval.run_eval --retriever index    # лише пошук src.index (T7), до готовності T8
     python -m eval.run_eval --retriever keyword  # базовий пошук за словами по data/chunks
 
 Метрики:
-- Recall@1, Recall@5: правильний пункт (акт + пункт/підпункт) є серед перших k чанків.
-- Цитати (якщо є відповіді): цитата дослівно є в тексті акта, пункт цитати правильний,
-  у кожної цитати є дата редакції.
+- Recall@5 (лише асистент; ще Recall@1): правильний пункт (акт + пункт/підпункт) є серед
+  перших k знайдених чанків.
+- Точність цитування (асистент і NotebookLM, однакове правило): відповідь посилається на
+  правильний акт і правильний пункт.
+- Додатково для асистента: цитата дослівно є в тексті акта, у кожної цитати є дата редакції.
 - Відмова: для питань поза базою (in_base = «ні») асистент має відмовити.
 - Порівняння з NotebookLM: з eval/t11a_notebooklm_results.csv (T11a), якщо файл заповнено.
 
@@ -275,6 +278,17 @@ def load_notebooklm(path: Path = NLM_CSV) -> dict[str, dict]:
         return {r["id"].strip(): r for r in csv.DictReader(f) if (r.get("id") or "").strip()}
 
 
+CITATION_ACCURACY = "Точність цитування"
+
+
+def _nlm_citation_ok(row: dict) -> bool | None:
+    """Правило T11a: збіг і акта, і номера пункту."""
+    act, point = _yes(row.get("act_match")), _yes(row.get("point_match"))
+    if act is None and point is None:
+        return None
+    return bool(act) and bool(point)
+
+
 def _yes(v: str | None) -> bool | None:
     v = (v or "").strip().lower()
     if v in ("так", "1", "yes", "true", "+"):
@@ -306,7 +320,7 @@ def summary(rows: list[Row], k: int = K) -> dict[str, str]:
     if any(r.answered for r in rows):
         verbatim = [r for r in answered if r.quotes_verbatim is not None]
         s["Цитати дослівні"] = _pct(sum(bool(r.quotes_verbatim) for r in verbatim), len(verbatim))
-        s["Пункт цитати правильний"] = _pct(sum(bool(r.citation_point_ok) for r in answered), len(in_base))
+        s[CITATION_ACCURACY] = _pct(sum(bool(r.citation_point_ok) for r in answered), len(in_base))
         s["Дата редакції в цитатах"] = _pct(sum(bool(r.dates_ok) for r in answered), len(answered))
         s["Відмова поза базою"] = _pct(sum(bool(r.refused) for r in out), len(out))
     errors = sum(1 for r in rows if r.error)
@@ -330,22 +344,18 @@ def render_report(rows: list[Row], mode: str, nlm: dict[str, dict], k: int = K) 
     ]
     s = summary(rows, k)
     nlm_in = [nlm[r.gold.id] for r in rows if r.gold.in_base and r.gold.id in nlm]
-    nlm_point = [_yes(x.get("point_match")) for x in nlm_in]
-    nlm_act = [_yes(x.get("act_match")) for x in nlm_in]
-    nlm_cols = {
-        f"Recall@{k}": _pct(sum(v is True for v in nlm_point), sum(v is not None for v in nlm_point))
-        if any(v is not None for v in nlm_point) else "—",
-        "Пункт цитати правильний": _pct(sum(v is True for v in nlm_point), sum(v is not None for v in nlm_point))
-        if any(v is not None for v in nlm_point) else "—",
-    }
+    nlm_ok = [_nlm_citation_ok(x) for x in nlm_in]
+    nlm_known = [v for v in nlm_ok if v is not None]
+    nlm_cols = {CITATION_ACCURACY: _pct(sum(nlm_known), len(nlm_known)) if nlm_known else "—"}
+    if nlm_known:
+        s.setdefault(CITATION_ACCURACY, "—")
     for name, value in s.items():
         lines.append(f"| {name} | {value} | {nlm_cols.get(name, '—')} |")
-    if any(v is not None for v in nlm_act):
-        lines.append(f"| Акт правильний | — | {_pct(sum(v is True for v in nlm_act), sum(v is not None for v in nlm_act))} |")
     lines += [
         "",
-        f"Для NotebookLM у рядку Recall@{k} стоїть частка відповідей із правильним пунктом "
-        "(у NotebookLM немає списку знайдених фрагментів).",
+        f"Recall@{k} рахується лише для асистента: у NotebookLM немає списку знайдених фрагментів. "
+        "Точність цитування — однакове правило для обох: відповідь посилається на правильний акт "
+        "і правильний пункт; знаменник — питання в базі.",
         "",
         "## По питаннях",
         "",
@@ -358,7 +368,7 @@ def render_report(rows: list[Row], mode: str, nlm: dict[str, dict], k: int = K) 
         top = "<br>".join(r.top_points) or "—"
         if r.error:
             top = f"помилка: {r.error}"
-        nlm_point_v = _yes(nlm.get(g.id, {}).get("point_match"))
+        nlm_point_v = _nlm_citation_ok(nlm[g.id]) if g.id in nlm else None
         lines.append(
             f"| {g.id} | {g.activity} | {ref} | {r.rank or '—'} | {top} | {_mark(r.quotes_verbatim)} | "
             f"{_mark(r.citation_point_ok)} | {_mark(r.dates_ok)} | {_mark(r.refused)} | {_mark(nlm_point_v)} |"
@@ -375,10 +385,24 @@ def _rag_functions() -> tuple[Retriever, Callable[[str, str], dict] | None]:
     return rag.retrieve, getattr(rag, "answer", None)
 
 
+def index_retriever(index_module: Any = None) -> Retriever:
+    """Пошук src.index.search (T7) з фільтром ролі; «усі» — без фільтра. Recall@5 до готовності T8."""
+    index = index_module or importlib.import_module("src.index")
+    client = index.get_client()
+    embed_model = index.get_embed_model()
+
+    def retrieve(question: str, activity: str, k: int = K) -> list[dict]:
+        role = None if activity == ALL else activity
+        return index.search(question, role, k, client=client, embed_model=embed_model)
+
+    return retrieve
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Оцінка асистента на еталонних питаннях")
-    p.add_argument("--retriever", choices=("rag", "keyword"), default="rag",
-                   help="rag — src.rag (T8); keyword — базовий пошук за словами по data/chunks")
+    p.add_argument("--retriever", choices=("rag", "index", "keyword"), default="rag",
+                   help="rag — src.rag (T8, пошук і відповіді); index — лише пошук src.index (T7); "
+                        "keyword — базовий пошук за словами по data/chunks")
     p.add_argument("--no-answer", action="store_true", help="лише пошук, без генерації відповідей")
     p.add_argument("--gold", type=Path, default=GOLD_CSV)
     p.add_argument("--chunks-dir", type=Path, default=CHUNKS_DIR)
@@ -399,6 +423,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         retrieve = keyword_retriever(chunks)
         mode = "keyword (базова лінія)"
+    elif args.retriever == "index":
+        try:
+            retrieve = index_retriever()
+        except ImportError as e:
+            print(f"src.index недоступний ({e}). Встановіть requirements.txt і зберіть індекс: python -m src.index --rebuild")
+            return 1
+        mode = "src.index (лише пошук, T7)"
     else:
         try:
             retrieve, answer = _rag_functions()
