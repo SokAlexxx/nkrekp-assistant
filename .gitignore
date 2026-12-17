@@ -227,3 +227,6 @@ data/raw/
 
 # Похідні чанки (src.chunker)
 data/chunks/
+
+# Векторний індекс (src.index)
+data/index/
