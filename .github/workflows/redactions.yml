@@ -1,7 +1,8 @@
 name: Перевірка редакцій
 
 # T13: картки й тексти актів з API відкритих даних ВРУ, журнал data/redactions.csv,
-# для змінених актів — чанкування і переіндексація (src.index.reindex, коли з'явиться T7).
+# для змінених актів — чанкування і переіндексація (src.index.reindex, коли з'явиться T7),
+# коміт індексу в main → Streamlit Community Cloud перерозгортає застосунок.
 on:
   workflow_dispatch:
     inputs:
@@ -9,13 +10,9 @@ on:
         description: "all — усі акти реєстру, або mvp_group (sprint1, sprint2)"
         default: all
         required: true
-      only_changed:
-        description: "Перевіряти лише акти зі списку змін API (r.json)"
-        type: boolean
-        default: false
-  # Щоденний запуск уночі за Києвом (00:30 UTC = 02:30 взимку). Увімкнути, коли ручний запуск перевірено.
-  # schedule:
-  #   - cron: "30 0 * * *"
+  # Щоденно вночі за Києвом: 01:00 UTC = 03:00 взимку, 04:00 влітку (API: ≤ 60 запитів/хв).
+  schedule:
+    - cron: "0 1 * * *"
 
 permissions:
   contents: write
@@ -30,7 +27,6 @@ jobs:
     timeout-minutes: 30
     env:
       SCOPE: ${{ inputs.scope || 'all' }}
-      ONLY_CHANGED: ${{ inputs.only_changed && '--only-changed' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -52,7 +48,7 @@ jobs:
         id: check
         run: |
           if [ "$SCOPE" = "all" ]; then ARGS="--all"; else ARGS="--group $SCOPE"; fi
-          python -m src.updates $ARGS $ONLY_CHANGED
+          python -m src.updates $ARGS
 
       - name: Коміт журналу та індексу
         run: |

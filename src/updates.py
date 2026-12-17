@@ -5,15 +5,13 @@
 (changed = true або new) — повторне чанкування і переіндексація.
 
 Переіндексація викликає src.index.reindex(act_ids), якщо модуль уже є (T7);
-інакше крок пропускається з попередженням.
+інакше крок пропускається з попередженням. Відбір актів за списком змін Ради (r.json)
+і --dry-run — задача T14a.
 
---only-changed спершу читає список змінених документів API (/laws/main/r.json) і перевіряє
-лише акти, чий nreg є в цьому списку. Якщо список не вдалося отримати чи розібрати,
-перевіряються всі вибрані акти.
+Дата останньої перевірки для UI: last_checks() і check_caption(act_id).
 
 Запуск:
     python -m src.updates --all
-    python -m src.updates --group sprint1 --only-changed
 У GitHub Actions пише підсумок у $GITHUB_STEP_SUMMARY і список змінених актів
 у $GITHUB_OUTPUT (changed=A06,A13).
 """
@@ -23,10 +21,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
-import json
 import logging
 import os
-import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -35,14 +31,13 @@ from typing import Any, Callable, Mapping
 
 from src import chunker, loader
 from src.loader import (
-    OPENDATA_BASE,
+    KYIV,
     RAW_DIR,
     REDACTIONS_CSV,
     REGISTRY_DIR,
     Act,
     LocalFileSource,
     OpenDataSource,
-    SkipAct,
     Source,
     load_registry,
     select_acts,
@@ -50,12 +45,8 @@ from src.loader import (
 
 log = logging.getLogger("updates")
 
-CHANGED_LIST_URL = OPENDATA_BASE + "/laws/main/r.json"
 LOG_FILE = loader.DATA_DIR / "updates.log"
 CHANGED_VALUES = ("true", "new")
-
-# nreg у списку змін: «v1468874-17», «2019-19», «1540-19» тощо.
-_NREG_RE = re.compile(r"^[0-9a-z]+(?:-[0-9a-z]+)*-\d{2}$")
 
 
 @dataclass
@@ -63,67 +54,8 @@ class UpdateResult:
     checked: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
-    not_in_change_list: list[str] = field(default_factory=list)
     rechunked: list[str] = field(default_factory=list)
     reindexed: bool | None = None  # None — переіндексація недоступна або не потрібна
-
-
-# ---------------------------------------------------------------- список змін API
-
-
-def nregs_from_payload(payload: Any) -> set[str]:
-    """Усі рядки, схожі на nreg, з довільної JSON-структури списку змін.
-
-    Формат r.json офіційно не задокументований, тому шукаємо рекурсивно
-    (значення рядків і ключі словників).
-    """
-    found: set[str] = set()
-    stack = [payload]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            s = item.strip().lower()
-            if _NREG_RE.match(s):
-                found.add(s)
-        elif isinstance(item, Mapping):
-            stack.extend(item.keys())
-            stack.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
-    return found
-
-
-def fetch_change_list(source: OpenDataSource) -> set[str] | None:
-    """nreg змінених документів з r.json або None, якщо список отримати не вдалося."""
-    try:
-        resp = source._request(CHANGED_LIST_URL, None)
-    except SkipAct as e:
-        log.warning("Список змін недоступний (%s), перевіряю всі акти", e)
-        return None
-    ctype = resp.headers.get("Content-Type", "")
-    if "html" in ctype.lower():
-        log.warning("Замість JSON списку змін прийшов HTML (%s), перевіряю всі акти", ctype)
-        return None
-    try:
-        payload = json.loads(loader._decode(resp.content, ctype))
-    except (json.JSONDecodeError, TypeError) as e:
-        log.warning("Список змін не є JSON (%s), перевіряю всі акти", e)
-        return None
-    nregs = nregs_from_payload(payload)
-    if not nregs:
-        log.warning("У списку змін не знайдено жодного nreg, перевіряю всі акти")
-        return None
-    return nregs
-
-
-def filter_by_change_list(acts: list[Act], nregs: set[str] | None) -> tuple[list[Act], list[Act]]:
-    """(акти для перевірки, акти поза списком змін). Акти local перевіряються завжди."""
-    if nregs is None:
-        return list(acts), []
-    keep, rest = [], []
-    for a in acts:
-        (keep if a.source == "local" or a.nreg.lower() in nregs else rest).append(a)
-    return keep, rest
 
 
 # ---------------------------------------------------------------- переіндексація
@@ -189,7 +121,6 @@ def render_summary(res: UpdateResult) -> str:
         f"| Перевірено ({len(res.checked)}) | {ids(res.checked)} |",
         f"| Змінено або нові ({len(res.changed)}) | {ids(res.changed)} |",
         f"| Пропущено ({len(res.skipped)}) | {ids(res.skipped)} |",
-        f"| Немає у списку змін API ({len(res.not_in_change_list)}) | {ids(res.not_in_change_list)} |",
         f"| Перечанковано | {ids(res.rechunked)} |",
         "",
         f"Переіндексація: {reindex}.",
@@ -211,6 +142,41 @@ def write_github_outputs(res: UpdateResult, env: Mapping[str, str] = os.environ)
             f.write(f"skipped={','.join(res.skipped)}\n")
 
 
+# ---------------------------------------------------------------- дата перевірки для UI
+
+
+def last_checks(redactions_csv: Path = REDACTIONS_CSV) -> dict[str, dict[str, str]]:
+    """Останній рядок журналу для кожного акта: redaction_date, checked_at, changed, source…"""
+    return loader._last_rows(Path(redactions_csv))
+
+
+def _ddmmyyyy(iso: str) -> str:
+    y, m, d = iso[:10].split("-")
+    return f"{d}.{m}.{y}"
+
+
+def check_caption(act_id: str, checks: Mapping[str, Mapping[str, str]] | None = None) -> str:
+    """Підпис для UI: «Редакція від 30.07.2026 · перевірено 18.12.2026 03:00».
+
+    Майбутня редакція: «· нова редакція з 01.03.2027» або «· є зміни, дату набрання чинності
+    не визначено». Дата 3000-01-01 ніколи не показується.
+    """
+    row = (checks if checks is not None else last_checks()).get(act_id)
+    if not row:
+        return "Редакцію ще не перевірено"
+    parts = []
+    if row.get("redaction_date"):
+        parts.append(f"Редакція від {_ddmmyyyy(row['redaction_date'])}")
+    if row.get("checked_at"):
+        checked = datetime.fromisoformat(row["checked_at"]).astimezone(KYIV)
+        parts.append(f"перевірено {checked.strftime('%d.%m.%Y %H:%M')}")
+    if row.get("future_redaction_date"):
+        parts.append(f"нова редакція з {_ddmmyyyy(row['future_redaction_date'])}")
+    elif row.get("future_redaction_undetermined") == "true":
+        parts.append("є зміни, дату набрання чинності не визначено")
+    return " · ".join(parts) or "Редакцію ще не перевірено"
+
+
 # ---------------------------------------------------------------- CLI
 
 
@@ -221,8 +187,6 @@ def main(argv: list[str] | None = None) -> int:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--group", default="sprint1", help="mvp_group з реєстру (типово sprint1)")
     g.add_argument("--all", action="store_true", help="усі акти реєстру")
-    p.add_argument("--only-changed", action="store_true",
-                   help="перевіряти лише акти зі списку змін API (r.json)")
     p.add_argument("--registry-dir", type=Path, default=REGISTRY_DIR)
     p.add_argument("--raw-dir", type=Path, default=RAW_DIR)
     p.add_argument("--redactions", type=Path, default=REDACTIONS_CSV)
@@ -236,20 +200,16 @@ def main(argv: list[str] | None = None) -> int:
         log.error("У реєстрі немає актів для вибору (--group %s)", args.group)
         return 1
 
-    opendata = OpenDataSource(raw_dir=args.raw_dir)
-    sources: dict[str, Source] = {"opendata": opendata, "local": LocalFileSource(raw_dir=args.raw_dir)}
-
-    rest: list[Act] = []
-    if args.only_changed:
-        acts, rest = filter_by_change_list(acts, fetch_change_list(opendata))
-        log.info("За списком змін API: перевіряю %d, без змін %d", len(acts), len(rest))
+    sources: dict[str, Source] = {
+        "opendata": OpenDataSource(raw_dir=args.raw_dir),
+        "local": LocalFileSource(raw_dir=args.raw_dir),
+    }
 
     res = check_updates(
         sources, acts, chunker.load_registry_rows(args.registry_dir),
         raw_dir=args.raw_dir, redactions_csv=args.redactions, chunks_dir=args.chunks_dir,
         reindex=None if args.no_reindex else find_reindex(), override=args.source,
     )
-    res.not_in_change_list = [a.id for a in rest]
     write_github_outputs(res)
     log.info("Готово: перевірено %d, змінено %s, пропущено %s",
              len(res.checked), res.changed or "—", res.skipped or "—")

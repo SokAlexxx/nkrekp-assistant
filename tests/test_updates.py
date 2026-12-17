@@ -1,13 +1,10 @@
 """Тести перевірки редакцій T13 (без мережі)."""
 
-import json
 from datetime import datetime
 from pathlib import Path
 
-from requests.structures import CaseInsensitiveDict
-
 from src import updates
-from src.loader import KYIV, Act, OpenDataSource, Throttle
+from src.loader import KYIV, Act
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ACT_HTML = (FIXTURES / "act_sample.html").read_text(encoding="utf-8")
@@ -82,62 +79,27 @@ def test_skipped_act_reported(tmp_path):
     assert res.skipped == ["A13"] and res.checked == []
 
 
-def test_nregs_from_payload_any_shape():
-    payload = {"list": [{"nreg": "v1468874-17", "datred": 20261217}, {"nreg": "2019-19"}],
-                "v1466874-17": {"x": 1}, "count": 3, "title": "Список змін"}
-    assert updates.nregs_from_payload(payload) == {"v1468874-17", "2019-19", "v1466874-17"}
-    assert updates.nregs_from_payload([]) == set()
+def test_check_caption_formats_dates(tmp_path):
+    checks = {
+        "A13": {"redaction_date": "2026-07-30", "checked_at": "2026-12-18T03:00:05+02:00",
+                "future_redaction_date": "", "future_redaction_undetermined": "false"},
+        "A10": {"redaction_date": "2026-07-30", "checked_at": "2026-12-18T01:00:05+00:00",
+                "future_redaction_date": "", "future_redaction_undetermined": "true"},
+        "A06": {"redaction_date": "2026-07-30", "checked_at": "2026-12-18T03:00:05+02:00",
+                "future_redaction_date": "2027-03-01", "future_redaction_undetermined": "true"},
+    }
+    assert updates.check_caption("A13", checks) == "Редакція від 30.07.2026 · перевірено 18.12.2026 03:00"
+    assert updates.check_caption("A10", checks) == (
+        "Редакція від 30.07.2026 · перевірено 18.12.2026 03:00 · є зміни, дату набрання чинності не визначено")
+    assert updates.check_caption("A06", checks).endswith("нова редакція з 01.03.2027")
+    assert updates.check_caption("A99", checks) == "Редакцію ще не перевірено"
 
 
-def test_filter_by_change_list_keeps_local():
-    keep, rest = updates.filter_by_change_list([A13, A10, A07], {"v1468874-17"})
-    assert [a.id for a in keep] == ["A13", "A07"]
-    assert [a.id for a in rest] == ["A10"]
-    keep, rest = updates.filter_by_change_list([A13, A10], None)
-    assert [a.id for a in keep] == ["A13", "A10"] and rest == []
-
-
-class FakeResponse:
-    def __init__(self, status_code=200, content=b"", headers=None):
-        self.status_code = status_code
-        self.content = content
-        self.headers = CaseInsensitiveDict(headers or {})
-
-
-class FakeSession:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = []
-
-    def get(self, url, headers=None, timeout=None):
-        self.calls.append((url, dict(headers or {})))
-        return self.responses.pop(0)
-
-
-def make_opendata(tmp_path, responses):
-    session = FakeSession(responses)
-    src = OpenDataSource(session=session, raw_dir=tmp_path, throttle=Throttle(sleep=lambda s: None))
-    return src, session
-
-
-def test_fetch_change_list_json(tmp_path):
-    body = json.dumps([{"nreg": "v1468874-17"}]).encode("utf-8")
-    src, session = make_opendata(tmp_path, [FakeResponse(200, body, {"Content-Type": "application/json"})])
-    assert updates.fetch_change_list(src) == {"v1468874-17"}
-    url, headers = session.calls[0]
-    assert url == "https://data.rada.gov.ua/laws/main/r.json"
-    assert headers["User-Agent"] == "OpenData"
-
-
-def test_fetch_change_list_maintenance_html_is_error(tmp_path):
-    html = (FIXTURES / "maintenance.html").read_bytes()
-    src, _ = make_opendata(tmp_path, [FakeResponse(200, html, {"Content-Type": "text/html; charset=utf-8"})])
-    assert updates.fetch_change_list(src) is None
-
-
-def test_fetch_change_list_http_error(tmp_path):
-    src, _ = make_opendata(tmp_path, [FakeResponse(500)])
-    assert updates.fetch_change_list(src) is None
+def test_last_checks_reads_journal(tmp_path):
+    run_check(tmp_path, {"A13": ACT_HTML}, [A13])
+    checks = updates.last_checks(tmp_path / "redactions.csv")
+    assert checks["A13"]["checked_at"] == "2026-12-18T02:30:00+02:00"
+    assert "3000" not in updates.check_caption("A13", checks)
 
 
 def test_github_outputs(tmp_path):
