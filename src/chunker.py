@@ -46,6 +46,7 @@ MAX_POINT_CHARS = 1500  # довший пункт ділимо за підпун
 BLOCK_CHARS = 1000  # розмір блоку для додатків і фолбеку
 MIN_COVERAGE = 0.5  # менше — фолбек
 MAX_HEADING_CHARS = 200
+MAX_LEAD_CHARS = 250  # контекстний рядок частини розбитого пункту
 
 POSTANOVA = "Постанова"
 
@@ -151,10 +152,11 @@ class Piece:
     items: list[Item]
     fallback: bool = False
     head: str | None = None  # перший рядок тексту (назва додатка)
+    lead: str | None = None  # контекстний рядок частини розбитого пункту (parent_lead)
 
     @property
     def text(self) -> str:
-        lines = [self.head] if self.head else []
+        lines = [x for x in (self.head, self.lead) if x]
         return "\n".join(lines + [i.text for i in self.items])
 
     @property
@@ -184,10 +186,62 @@ def _pack(items: list[Item], limit: int, head_len: int = 0) -> list[list[Item]]:
     return groups
 
 
+_SENTENCE_END_RE = re.compile(r":|[.;!?](?=\s+[A-ZА-ЯЄІЇҐ«\"]|\s*$)")
+
+
+def parent_lead(piece: Piece, max_chars: int = MAX_LEAD_CHARS) -> str:
+    """Контекстний рядок: «{point}. {перше речення пункту} …»."""
+    first = piece.items[0].text if piece.items else ""
+    m = NUMBER_RE.match(first)
+    if m:
+        first = first[m.end():].lstrip(". ").strip()
+    end = _SENTENCE_END_RE.search(first)
+    sentence = first[: end.end()] if end else first
+    if len(sentence) > max_chars:
+        cut = sentence[:max_chars]
+        sentence = cut[: cut.rfind(" ")] if " " in cut else cut
+        sentence = sentence.rstrip(" ,;:")
+    return f"{piece.point}. {sentence} …" if piece.point else f"{sentence} …"
+
+
+def _sub_marker(text: str) -> tuple[str, str] | None:
+    """(вид, номер) маркера підпункту: «20) » → (")", "20"), «2.2.1. » → (".", "2.2.1")."""
+    if SUB_RE.match(text):
+        return ")", text[: text.index(")")]
+    m = NUMBER_RE.match(text)
+    if m:
+        return ".", m.group(1)
+    return None
+
+
+def _point_with_subs(point: str | None, subs: list[str]) -> str | None:
+    if not subs or not point:
+        return point
+    return f"{point}, пп. {subs[0]}" if len(subs) == 1 else f"{point}, пп. {subs[0]}–{subs[-1]}"
+
+
 def split_point(piece: Piece, limit: int = MAX_POINT_CHARS) -> list[Piece]:
-    """Пункт довший за limit → частини за підпунктами; кожна зберігає point батька."""
+    """Пункт довший за limit → частини за підпунктами.
+
+    Частини 2+ починаються з контекстного рядка (parent_lead); point кожної частини
+    доповнено номерами підпунктів, що в ній є: «п. 2.2, пп. 20–24».
+    """
     if len(piece.text) <= limit:
         return [piece]
+    lead = parent_lead(piece)
+    budget = limit - len(lead) - 1
+
+    # номер підпункту верхнього рівня, до якого належить кожен абзац
+    kind: str | None = None
+    current: str | None = None
+    sub_of: dict[int, str | None] = {}
+    for item in piece.items:
+        if item.is_sub:
+            marker = _sub_marker(item.text)
+            if marker and (kind is None or marker[0] == kind):
+                kind, current = marker[0], marker[1]
+        sub_of[id(item)] = current
+
     groups: list[list[Item]] = []
     for item in piece.items:
         if not groups or item.is_sub:
@@ -196,20 +250,30 @@ def split_point(piece: Piece, limit: int = MAX_POINT_CHARS) -> list[Piece]:
     parts: list[list[Item]] = []
     cur: list[Item] = []
     for g in groups:
-        if _joined_len(g) > limit:  # підпункт сам задовгий — пакуємо його абзаци по одному
+        if _joined_len(g) > budget:  # підпункт сам задовгий — пакуємо його абзаци по одному
             for item in g:
-                if cur and _joined_len(cur + [item]) > limit:
+                if cur and _joined_len(cur + [item]) > budget:
                     parts.append(cur)
                     cur = []
                 cur.append(item)
             continue
-        if cur and _joined_len(cur + g) > limit:
+        if cur and _joined_len(cur + g) > budget:
             parts.append(cur)
             cur = []
         cur.extend(g)
     if cur:
         parts.append(cur)
-    return [Piece(piece.section, piece.point, p) for p in parts]
+
+    result = []
+    for k, p in enumerate(parts):
+        subs: list[str] = []
+        for item in p:
+            s = sub_of[id(item)]
+            if s is not None and s not in subs:
+                subs.append(s)
+        result.append(Piece(piece.section, _point_with_subs(piece.point, subs), p,
+                            lead=lead if k else None))
+    return result
 
 
 # ---------------------------------------------------------------- структурний розбір
@@ -531,6 +595,7 @@ def build_chunks(act_id: str, html: str, meta: dict, row: dict) -> tuple[list[di
                 "source": meta.get("source"),
                 "fallback": piece.fallback,
                 "amendments": piece.amendments,
+                "parent_lead": piece.lead,
                 "text": piece.text,
             }
         )

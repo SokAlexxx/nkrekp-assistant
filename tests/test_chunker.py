@@ -15,6 +15,7 @@ from src.chunker import (
     chunk_paras,
     clean_form_line,
     load_registry_rows,
+    parent_lead,
     read_paras,
     split_point,
 )
@@ -94,8 +95,8 @@ def test_points_with_sections_and_restarting_numbering():
         "розд. I гл. 1 п. 1",
         "розд. I гл. 1 п. 2",
         "розд. I гл. 2 п. 1",
-        "розд. I гл. 2 п. 2",
-        "розд. I гл. 2 п. 2",
+        "розд. I гл. 2 п. 2, пп. 1–4",
+        "розд. I гл. 2 п. 2, пп. 5",
         "розд. II гл. 1 п. 1",
         "додаток 1",
     ]
@@ -139,16 +140,25 @@ def test_numbered_chapters_like_licence_conditions():
 # ---------------------------------------------------------------- поділ довгого пункту
 
 
+LEAD_22 = "розд. I гл. 2 п. 2. Ліцензіат при поданні звітності повинен: …"
+
+
+def _without_lead(p) -> str:
+    return p.text[len(p.lead) + 1:] if p.lead else p.text
+
+
 def test_long_point_split_by_subpoints():
-    parts = [p for p in _pieces("act_chapters.html").pieces if p.point == "розд. I гл. 2 п. 2"]
-    assert len(parts) == 2
+    parts = [p for p in _pieces("act_chapters.html").pieces if p.point.startswith("розд. I гл. 2 п. 2")]
+    assert [p.point for p in parts] == ["розд. I гл. 2 п. 2, пп. 1–4", "розд. I гл. 2 п. 2, пп. 5"]
     assert all(len(p.text) <= MAX_POINT_CHARS for p in parts)
+    assert parts[0].lead is None
     assert parts[0].text.startswith("2. Ліцензіат при поданні звітності повинен:")
-    assert parts[1].text.startswith("5) ")
+    assert parts[1].lead == LEAD_22
+    assert parts[1].text.startswith(LEAD_22 + "\n5) ")
     assert parts[0].anchor != parts[1].anchor
     # примітка лишається в частині з абзацом, після якого стоїть
     assert parts[0].amendments == [] and len(parts[1].amendments) == 1
-    whole = "\n".join(p.text for p in parts)
+    whole = "\n".join(_without_lead(p) for p in parts)
     assert whole.count("підпункт") == 5
 
 
@@ -162,9 +172,54 @@ def test_split_point_oversized_subpoint_falls_back_to_paragraphs():
     ])
     parts = split_point(piece)
     assert [p.anchor for p in parts] == ["n1", "n3"]
-    assert all(p.point == "п. 1" for p in parts)
+    # друга частина: продовження підпункту 1 і підпункт 2
+    assert [p.point for p in parts] == ["п. 1, пп. 1", "п. 1, пп. 1–2"]
+    assert [p.lead for p in parts] == [None, "п. 1. Вступ …"]
     assert all(len(p.text) <= MAX_POINT_CHARS for p in parts)
-    assert "\n".join(p.text for p in parts) == piece.text
+    assert "\n".join(_without_lead(p) for p in parts) == piece.text
+
+
+def _long_point(subs: list[str], intro: str = "2.2. Ліцензіат зобов’язаний:") -> Piece:
+    items = [Item(intro, "n1")]
+    items += [Item(f"{s} " + "д" * 400 + ";", f"n{i + 2}", is_sub=True) for i, s in enumerate(subs)]
+    return Piece(None, "п. 2.2", items)
+
+
+def test_letter_subpoints_and_single_subpoint_label():
+    parts = split_point(_long_point(["а)", "б)", "в)", "г)"]))
+    assert [p.point for p in parts] == ["п. 2.2, пп. а–в", "п. 2.2, пп. г"]
+    assert parts[1].text.startswith("п. 2.2. Ліцензіат зобов’язаний: …\nг) ")
+
+
+def test_nested_subpoints_not_in_label():
+    items = [Item("2.2. Ліцензіат зобов’язаний:", "n1")]
+    for k in range(1, 4):
+        items.append(Item(f"2.2.{k}. " + "е" * 300 + ":", f"a{k}", is_sub=True))
+        items += [Item(f"{j}) " + "є" * 100 + ";", f"a{k}{j}", is_sub=True) for j in (1, 2)]
+    parts = split_point(Piece(None, "п. 2.2", items))
+    assert len(parts) == 2
+    # «1)», «2)» усередині 2.2.3 належать до підпункту 2.2.3, а не стають «пп. 1–2»
+    assert [p.point for p in parts] == ["п. 2.2, пп. 2.2.1–2.2.3", "п. 2.2, пп. 2.2.3"]
+
+
+@pytest.mark.parametrize(
+    "intro, expected",
+    [
+        ("2.2. Ліцензіат зобов’язаний:", "п. 2.2. Ліцензіат зобов’язаний: …"),
+        ("2.2. Ліцензіат відповідно до п. 3.2 цих Правил і постанови № 5 від 10.01.2025 подає звіт. Далі інше.",
+         "п. 2.2. Ліцензіат відповідно до п. 3.2 цих Правил і постанови № 5 від 10.01.2025 подає звіт. …"),
+        ("2.2 Без крапки після номера; Далі інше", "п. 2.2. Без крапки після номера; …"),
+        ("2.2. Ліцензіат подає звіт; щокварталу", "п. 2.2. Ліцензіат подає звіт; щокварталу …"),
+    ],
+)
+def test_parent_lead_first_sentence(intro, expected):
+    assert parent_lead(Piece(None, "п. 2.2", [Item(intro, "n1")])) == expected
+
+
+def test_parent_lead_truncated():
+    lead = parent_lead(Piece(None, "п. 2.2", [Item("2.2. " + "слово " * 100, "n1")]))
+    assert len(lead) <= len("п. 2.2. ") + chunker.MAX_LEAD_CHARS + 2
+    assert lead.endswith("слово …")
 
 
 def test_short_point_not_split():
@@ -280,8 +335,12 @@ def test_chunk_metadata_from_registry_and_meta():
     assert set(c) == {
         "chunk_id", "act_id", "title", "number", "date", "market", "activity", "section", "point",
         "anchor", "source_url", "redaction_date", "future_redaction_date",
-        "future_redaction_undetermined", "source", "fallback", "amendments", "text",
+        "future_redaction_undetermined", "source", "fallback", "amendments", "parent_lead", "text",
     }
+    split = [c for c in chunks if c["parent_lead"]]
+    assert [c["point"] for c in split] == ["розд. I гл. 2 п. 2, пп. 5"]
+    assert split[0]["text"].startswith(split[0]["parent_lead"] + "\n5) ")
+    assert all(c["parent_lead"] is None for c in chunks if c not in split)
     assert "3000" not in json.dumps(chunks, ensure_ascii=False)
 
 

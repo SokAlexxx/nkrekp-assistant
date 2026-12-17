@@ -42,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{c['chunk_id']} | {c.get('point')} | {c.get('anchor')}{fb}")
         print(f"  розділ: {c.get('section')}")
         print(f"  {c.get('source_url')}")
+        if c.get("parent_lead"):
+            print(f"  контекст: {c['parent_lead']}")
         preview = c["text"][:PREVIEW_CHARS].replace("\n", " ⏎ ")
         print(f"  {preview}{'…' if len(c['text']) > PREVIEW_CHARS else ''}\n")
     return 0
