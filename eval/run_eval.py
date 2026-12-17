@@ -2,6 +2,7 @@
 
 Одна команда дає звіт у Markdown:
     python -m eval.run_eval                      # пошук і відповіді з src.rag (T8)
+    python -m eval.run_eval --retriever index    # лише пошук src.index (T7), до готовності T8
     python -m eval.run_eval --retriever keyword  # базовий пошук за словами по data/chunks
 
 Метрики:
@@ -384,10 +385,24 @@ def _rag_functions() -> tuple[Retriever, Callable[[str, str], dict] | None]:
     return rag.retrieve, getattr(rag, "answer", None)
 
 
+def index_retriever(index_module: Any = None) -> Retriever:
+    """Пошук src.index.search (T7) з фільтром ролі; «усі» — без фільтра. Recall@5 до готовності T8."""
+    index = index_module or importlib.import_module("src.index")
+    client = index.get_client()
+    embed_model = index.get_embed_model()
+
+    def retrieve(question: str, activity: str, k: int = K) -> list[dict]:
+        role = None if activity == ALL else activity
+        return index.search(question, role, k, client=client, embed_model=embed_model)
+
+    return retrieve
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Оцінка асистента на еталонних питаннях")
-    p.add_argument("--retriever", choices=("rag", "keyword"), default="rag",
-                   help="rag — src.rag (T8); keyword — базовий пошук за словами по data/chunks")
+    p.add_argument("--retriever", choices=("rag", "index", "keyword"), default="rag",
+                   help="rag — src.rag (T8, пошук і відповіді); index — лише пошук src.index (T7); "
+                        "keyword — базовий пошук за словами по data/chunks")
     p.add_argument("--no-answer", action="store_true", help="лише пошук, без генерації відповідей")
     p.add_argument("--gold", type=Path, default=GOLD_CSV)
     p.add_argument("--chunks-dir", type=Path, default=CHUNKS_DIR)
@@ -408,6 +423,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         retrieve = keyword_retriever(chunks)
         mode = "keyword (базова лінія)"
+    elif args.retriever == "index":
+        try:
+            retrieve = index_retriever()
+        except ImportError as e:
+            print(f"src.index недоступний ({e}). Встановіть requirements.txt і зберіть індекс: python -m src.index --rebuild")
+            return 1
+        mode = "src.index (лише пошук, T7)"
     else:
         try:
             retrieve, answer = _rag_functions()

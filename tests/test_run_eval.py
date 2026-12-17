@@ -158,3 +158,21 @@ def test_cli_keyword_and_notebooklm(tmp_path):
     full = ev.render_report(rows, "test", ev.load_notebooklm(nlm))
     assert "| Точність цитування | 50% (1/2) | 50% (1/2) |" in full
     assert "data.rada.gov.ua" in report
+
+
+def test_index_retriever_maps_role():
+    calls = []
+
+    class FakeIndex:
+        get_client = staticmethod(lambda: "client")
+        get_embed_model = staticmethod(lambda: "embed")
+
+        @staticmethod
+        def search(q, role, k, client=None, embed_model=None):
+            calls.append((q, role, k, client, embed_model))
+            return CHUNKS[:1]
+
+    retrieve = ev.index_retriever(FakeIndex)
+    assert retrieve("питання", "усі", 5) == CHUNKS[:1]
+    retrieve("питання", "трейдер", 5)
+    assert calls == [("питання", None, 5, "client", "embed"), ("питання", "трейдер", 5, "client", "embed")]
