@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Кеш завантажених актів
+data/raw/
+
+# Похідні чанки (src.chunker)
+data/chunks/
