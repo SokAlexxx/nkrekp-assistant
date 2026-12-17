@@ -1,8 +1,8 @@
 """Оцінка якості асистента на еталонних питаннях (T11b).
 
 Одна команда дає звіт у Markdown:
-    python -m eval.evaluate                      # пошук і відповіді з src.rag (T8)
-    python -m eval.evaluate --retriever keyword  # базовий пошук за словами по data/chunks
+    python -m eval.run_eval                      # пошук і відповіді з src.rag (T8)
+    python -m eval.run_eval --retriever keyword  # базовий пошук за словами по data/chunks
 
 Метрики:
 - Recall@1, Recall@5: правильний пункт (акт + пункт/підпункт) є серед перших k чанків.

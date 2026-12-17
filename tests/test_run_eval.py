@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from eval import evaluate as ev
+from eval import run_eval as ev
 
 FIX = Path(__file__).parent / "fixtures"
 
