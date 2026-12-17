@@ -1,0 +1,77 @@
+name: Перевірка редакцій
+
+# T13: картки й тексти актів з API відкритих даних ВРУ, журнал data/redactions.csv,
+# для змінених актів — чанкування і переіндексація (src.index.reindex, коли з'явиться T7).
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "all — усі акти реєстру, або mvp_group (sprint1, sprint2)"
+        default: all
+        required: true
+      only_changed:
+        description: "Перевіряти лише акти зі списку змін API (r.json)"
+        type: boolean
+        default: false
+  # Щоденний запуск уночі за Києвом (00:30 UTC = 02:30 взимку). Увімкнути, коли ручний запуск перевірено.
+  # schedule:
+  #   - cron: "30 0 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: redactions
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SCOPE: ${{ inputs.scope || 'all' }}
+      ONLY_CHANGED: ${{ inputs.only_changed && '--only-changed' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Кеш data/raw/ між запусками: If-Modified-Since замість повного завантаження.
+      - uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: raw-${{ github.run_id }}
+          restore-keys: raw-
+
+      - name: Перевірка редакцій
+        id: check
+        run: |
+          if [ "$SCOPE" = "all" ]; then ARGS="--all"; else ARGS="--group $SCOPE"; fi
+          python -m src.updates $ARGS $ONLY_CHANGED
+
+      - name: Коміт журналу та індексу
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add data/redactions.csv
+          if [ -d data/index ]; then git add data/index; fi
+          if git diff --cached --quiet; then
+            echo "Змін для коміту немає"
+          else
+            CHANGED="${{ steps.check.outputs.changed }}"
+            git commit -m "Перевірка редакцій: ${CHANGED:-без змін текстів}"
+            git push
+          fi
+
+      - name: Лог
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updates-log
+          path: data/*.log
+          if-no-files-found: ignore
