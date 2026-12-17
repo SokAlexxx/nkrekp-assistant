@@ -109,3 +109,24 @@ def test_github_outputs(tmp_path):
     assert "| Змінено або нові (1) | A13 |" in summary.read_text(encoding="utf-8")
     assert "data.rada.gov.ua" in summary.read_text(encoding="utf-8")
     assert output.read_text(encoding="utf-8") == "changed=A13\nskipped=A07\n"
+
+
+def test_find_reindex_uses_reindex_act_per_act(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    calls = []
+    fake = types.ModuleType("src.index")
+    fake.INDEX_DIR = tmp_path / "index"
+    fake.get_client = lambda d: ("client", d)
+    fake.get_embed_model = lambda: "embed"
+    fake.reindex_act = lambda act_id, chunks_dir, client, embed: calls.append((act_id, chunks_dir, client, embed))
+    monkeypatch.setitem(sys.modules, "src.index", fake)
+    monkeypatch.setattr(updates.importlib.util, "find_spec", lambda name: object())
+
+    assert updates.find_reindex(tmp_path / "chunks") is None  # індексу ще немає
+    fake.INDEX_DIR.mkdir()
+    fn = updates.find_reindex(tmp_path / "chunks")
+    fn(["A13", "A10"])
+    assert [c[0] for c in calls] == ["A13", "A10"]
+    assert calls[0][1:] == (tmp_path / "chunks", ("client", fake.INDEX_DIR), "embed")

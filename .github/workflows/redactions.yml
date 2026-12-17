@@ -1,7 +1,7 @@
 name: Перевірка редакцій
 
 # T13: картки й тексти актів з API відкритих даних ВРУ, журнал data/redactions.csv,
-# для змінених актів — чанкування і переіндексація (src.index.reindex, коли з'явиться T7),
+# для змінених актів — чанкування і переіндексація (src.index.reindex_act, T7),
 # коміт індексу в main → Streamlit Community Cloud перерозгортає застосунок.
 on:
   workflow_dispatch:
@@ -55,7 +55,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git add data/redactions.csv
-          if [ -d data/index ]; then git add data/index; fi
+          # Індекс комітиться, лише якщо data/index/ не в .gitignore (рішення T7/T19).
+          if [ -d data/index ] && ! git check-ignore -q data/index; then git add data/index; fi
           if git diff --cached --quiet; then
             echo "Змін для коміту немає"
           else

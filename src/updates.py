@@ -4,8 +4,8 @@
 запис у журнал data/redactions.csv, і для актів зі зміненою датою редакції або хешем тексту
 (changed = true або new) — повторне чанкування і переіндексація.
 
-Переіндексація викликає src.index.reindex(act_ids), якщо модуль уже є (T7);
-інакше крок пропускається з попередженням. Відбір актів за списком змін Ради (r.json)
+Переіндексація — через src.index (T7: reindex_act для кожного зміненого акта), якщо модуль
+та індекс data/index/ уже є; інакше крок пропускається з попередженням. Відбір актів за списком змін Ради (r.json)
 і --dry-run — задача T14a.
 
 Дата останньої перевірки для UI: last_checks() і check_caption(act_id).
@@ -61,13 +61,34 @@ class UpdateResult:
 # ---------------------------------------------------------------- переіндексація
 
 
-def find_reindex() -> Callable[[list[str]], Any] | None:
-    """src.index.reindex(act_ids), якщо T7 уже в репозиторії."""
+def find_reindex(chunks_dir: Path = chunker.CHUNKS_DIR) -> Callable[[list[str]], Any] | None:
+    """Переіндексація змінених актів через src.index (T7), якщо модуль і індекс уже є.
+
+    Підтримує src.index.reindex(act_ids) і src.index.reindex_act(act_id, chunks_dir, client, embed_model).
+    Індексу на диску немає → None: частковий індекс із самих змінених актів не має сенсу,
+    спершу потрібен python -m src.index --rebuild.
+    """
     if importlib.util.find_spec("src.index") is None:
         return None
     module = importlib.import_module("src.index")
+    index_dir = Path(getattr(module, "INDEX_DIR", loader.DATA_DIR / "index"))
+    if not index_dir.exists():
+        log.warning("Індексу %s немає: переіндексацію пропущено (спершу python -m src.index --rebuild)", index_dir)
+        return None
     fn = getattr(module, "reindex", None)
-    return fn if callable(fn) else None
+    if callable(fn):
+        return fn
+    per_act = getattr(module, "reindex_act", None)
+    if not callable(per_act):
+        return None
+
+    def reindex(act_ids: list[str]) -> None:
+        client = module.get_client(index_dir)
+        embed_model = module.get_embed_model()
+        for act_id in act_ids:
+            per_act(act_id, chunks_dir, client, embed_model)
+
+    return reindex
 
 
 # ---------------------------------------------------------------- конвеєр
@@ -208,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     res = check_updates(
         sources, acts, chunker.load_registry_rows(args.registry_dir),
         raw_dir=args.raw_dir, redactions_csv=args.redactions, chunks_dir=args.chunks_dir,
-        reindex=None if args.no_reindex else find_reindex(), override=args.source,
+        reindex=None if args.no_reindex else find_reindex(args.chunks_dir), override=args.source,
     )
     write_github_outputs(res)
     log.info("Готово: перевірено %d, змінено %s, пропущено %s",
