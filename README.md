@@ -23,6 +23,7 @@ pip install -r requirements.txt
 python -m src.loader --group sprint1
 python -m src.chunker --group sprint1
 python -m src.index --rebuild
+python -m src.updates --changes --dry-run   # що оновив би список змін Ради (r.json)
 python -m pytest
 ```
 
