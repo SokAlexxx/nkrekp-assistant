@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = ROOT / "eval"
 GOLD_CSV = EVAL_DIR / "gold_questions.csv"
-NLM_CSV = EVAL_DIR / "t11a_notebooklm_results.csv"
+NLM_CSV = EVAL_DIR / "results" / "t11a_notebooklm_results.csv"  # результати T11a (PR #35)
 REPORT_MD = EVAL_DIR / "report.md"
 CHUNKS_DIR = ROOT / "data" / "chunks"
 
