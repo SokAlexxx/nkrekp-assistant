@@ -1,0 +1,231 @@
+"""Тести Streamlit-чату: чисті функції src.ui і прогін app.py через AppTest
+без мережі (індекс, модель ембедінгів і src.rag.answer підмінено)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from src import index, rag, ui
+from src.index import Role
+
+ROOT = Path(__file__).resolve().parent.parent
+APP = str(ROOT / "app.py")
+
+CLAIM_OK = {
+    "text": "t",
+    "quote": "До заяви про отримання ліцензії здобувачем ліцензії додаються документи",
+    "chunk_id": "A13:10",
+    "verified": True,
+    "act_id": "A13",
+    "title": "Ліцензійні умови з перепродажу",
+    "point": "п. 1.7",
+    "source_url": "https://zakon.rada.gov.ua/laws/show/v1468874-17#n101",
+    "redaction_date": "2026-07-30",
+}
+CLAIM_BAD = {**CLAIM_OK, "quote": "вигадана цитата", "verified": False}
+
+RESULT = {
+    "question": "Які документи?",
+    "role": None,
+    "answer": "Додаються документи за вичерпним переліком (п. 1.7).",
+    "confirmed": True,
+    "claims": [CLAIM_OK, CLAIM_BAD],
+    "missing": "",
+    "acts": [
+        {
+            "act_id": "A13",
+            "title": "Ліцензійні умови з перепродажу",
+            "redaction_date": "2026-07-30",
+            "checked_at": "2026-12-18T01:31:35+02:00",
+            "checked_at_display": "18.12.2026 01:31",
+            "future_warning": "До акта внесено зміни, дату набрання ними чинності не визначено.",
+            "points": [],
+        }
+    ],
+    "chunks": [{"chunk_id": "A13:10", "act_id": "A13", "point": "п. 1.7", "source_url": CLAIM_OK["source_url"],
+                "title": "ЛУ", "score": 0.87}],
+    "attribution": rag.ATTRIBUTION,
+    "disclaimer": rag.DISCLAIMER,
+    "error": None,
+}
+
+REGISTRY = """id,title,market,activity,rada_url
+A06,Порядок,усі,усі,https://zakon.rada.gov.ua/laws/show/a
+A13,ЛУ трейдер,е/е,трейдер,https://zakon.rada.gov.ua/laws/show/b
+A08,ЛУ постачання,е/е,постачання; агрегація,https://zakon.rada.gov.ua/laws/show/c
+G03,ЛУ газ,газ,зберігання газу,https://zakon.rada.gov.ua/laws/show/d
+"""
+
+
+@pytest.fixture
+def registry_dir(tmp_path):
+    d = tmp_path / "registry"
+    d.mkdir()
+    (d / "acts.csv").write_text(REGISTRY, encoding="utf-8")
+    return d
+
+
+# ---------------------------------------------------------------- ролі
+
+
+def test_role_options_from_registry(registry_dir):
+    opts = ui.role_options(None, registry_dir)
+    assert list(opts)[0] == ui.NO_ROLE and opts[ui.NO_ROLE] is None
+    assert opts["е/е: трейдер"] == Role("е/е", "трейдер")
+    assert "газ: зберігання газу" in opts
+    assert not any("усі" in k for k in opts if k != ui.NO_ROLE)
+
+
+def test_role_options_only_indexed_markets(registry_dir):
+    opts = ui.role_options({"е/е", "усі"}, registry_dir)
+    assert set(opts) == {ui.NO_ROLE, "агрегація", "постачання", "трейдер"}
+    assert opts["трейдер"] == Role("е/е", "трейдер")
+
+
+def test_indexed_markets():
+    col = SimpleNamespace(get=lambda include: {"metadatas": [{"market": "е/е"}, {"market": "усі"}, {}, None]})
+    assert ui.indexed_markets(col) == {"е/е", "усі"}
+
+
+# ---------------------------------------------------------------- ключ
+
+
+class Secrets(dict):
+    pass
+
+
+class BrokenSecrets:
+    def get(self, key):
+        raise FileNotFoundError("немає secrets.toml")
+
+
+def test_api_key_env_file_first(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("ANTHROPIC_API_KEY=з-файла\n", encoding="utf-8")
+    assert ui.get_api_key(Secrets(ANTHROPIC_API_KEY="з-secrets"), env) == "з-файла"
+
+
+def test_api_key_from_secrets_when_no_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "з-середовища")
+    missing = tmp_path / ".env"
+    assert ui.get_api_key(Secrets(ANTHROPIC_API_KEY="з-secrets"), missing) == "з-secrets"
+    assert ui.get_api_key(Secrets(), missing) is None
+    assert ui.get_api_key(BrokenSecrets(), missing) is None
+    assert ui.get_api_key(None, missing) is None
+
+
+# ---------------------------------------------------------------- Markdown
+
+
+def test_citation_md_verified_and_not():
+    ok = ui.citation_md(CLAIM_OK)
+    assert ok.startswith("✓ [A13 п. 1.7](https://zakon.rada.gov.ua/laws/show/v1468874-17#n101)")
+    assert "редакція від 30.07.2026" in ok and "> До заяви" in ok
+    bad = ui.citation_md(CLAIM_BAD)
+    assert bad.startswith("✗ ") and "не знайдено" in bad
+
+
+def test_citation_md_without_chunk():
+    md = ui.citation_md({"quote": "x", "chunk_id": "A99:1", "verified": False})
+    assert md.startswith("✗ A99:1")
+
+
+def test_act_caption():
+    cap = ui.act_caption(RESULT["acts"][0])
+    assert "редакція від 30.07.2026" in cap and "перевірено 18.12.2026 01:31" in cap
+    assert "ще не перевірено" in ui.act_caption({"act_id": "A07", "redaction_date": None})
+
+
+def test_attribution_md():
+    assert "Портал відкритих даних Верховної Ради України" in ui.ATTRIBUTION_MD
+    assert "https://data.rada.gov.ua" in ui.ATTRIBUTION_MD
+
+
+# ---------------------------------------------------------------- app.py (AppTest)
+
+
+@pytest.fixture
+def app(monkeypatch, registry_dir):
+    calls: list[dict] = []
+
+    def fake_answer(question, role=None, **kw):
+        calls.append({"question": question, "role": role, **kw})
+        return {**RESULT, "question": question}
+
+    fake_collection = SimpleNamespace(get=lambda include: {"metadatas": [{"market": "е/е"}]})
+    monkeypatch.setattr(index, "get_client", lambda *a, **k: "INDEX")
+    monkeypatch.setattr(index, "get_embed_model", lambda: "EMB")
+    monkeypatch.setattr(index, "get_collection", lambda client: fake_collection)
+    monkeypatch.setattr(ui, "REGISTRY_DIR", registry_dir)
+    monkeypatch.setattr(rag, "answer", fake_answer)
+    monkeypatch.setattr(rag, "get_client", lambda api_key: f"LLM:{api_key}")
+    monkeypatch.setattr(rag, "load_api_key", lambda env_file=None: "test-key")
+    st.cache_resource.clear()
+    yield calls
+    st.cache_resource.clear()
+
+
+def _all_markdown(at) -> str:
+    return "\n".join(m.value for m in at.markdown) + "\n" + "\n".join(c.value for c in at.caption)
+
+
+def test_app_initial_page(app):
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert at.title[0].value == "НКРЕКП-асистент"
+    opts = at.sidebar.selectbox[0].options
+    assert opts[0] == ui.NO_ROLE and "трейдер" in opts and not any("газ" in o for o in opts)
+    text = _all_markdown(at)
+    assert "Не є юридичною консультацією" in text
+    assert "Портал відкритих даних Верховної Ради України" in text
+
+
+def test_app_answer_with_citations(app):
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.sidebar.selectbox[0].select("трейдер").run()
+    at.chat_input[0].set_value("Які документи подаються?").run()
+    assert not at.exception
+    (call,) = app
+    assert call["role"] == Role("е/е", "трейдер")
+    assert call["client"] == "LLM:test-key" and call["index_client"] == "INDEX" and call["embed_model"] == "EMB"
+    text = _all_markdown(at)
+    assert RESULT["answer"] in text
+    assert "✓ [A13 п. 1.7](https://zakon.rada.gov.ua/laws/show/v1468874-17#n101)" in text
+    assert "✗ " in text
+    assert "перевірено 18.12.2026 01:31" in text
+    assert any("не визначено" in w.value for w in at.warning)
+    assert "Портал відкритих даних Верховної Ради України" in text and rag.DISCLAIMER in text
+
+
+def test_app_not_confirmed(app, monkeypatch):
+    monkeypatch.setattr(rag, "answer", lambda q, role=None, **kw: {
+        **RESULT, "confirmed": False, "answer": rag.NOT_CONFIRMED, "claims": [], "acts": [],
+        "missing": "Про тарифи на воду в актах нічого немає."})
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.chat_input[0].set_value("Які тарифи на воду в Києві?").run()
+    assert not at.exception
+    assert any(w.value == rag.NOT_CONFIRMED for w in at.warning)
+    assert "тарифи на воду" in _all_markdown(at)
+
+
+def test_app_error_shown(app, monkeypatch):
+    monkeypatch.setattr(rag, "answer", lambda q, role=None, **kw: {
+        **RESULT, "confirmed": False, "claims": [], "acts": [], "error": "модель повернула некоректний JSON"})
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.chat_input[0].set_value("питання").run()
+    assert not at.exception
+    assert any("некоректний JSON" in e.value for e in at.error)
+
+
+def test_app_without_key(app, monkeypatch):
+    monkeypatch.setattr(ui, "get_api_key", lambda secrets: None)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.chat_input[0].set_value("питання").run()
+    assert not at.exception
+    assert any("ANTHROPIC_API_KEY" in e.value for e in at.error)
+    assert app == []
