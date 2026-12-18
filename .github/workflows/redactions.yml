@@ -3,11 +3,13 @@ name: Перевірка редакцій
 # T13: картки й тексти актів з API відкритих даних ВРУ, журнал data/redactions.csv,
 # для змінених актів — чанкування і переіндексація (src.index.reindex_act, T7),
 # коміт індексу в main → Streamlit Community Cloud перерозгортає застосунок.
+# T14a: за розкладом — інкрементально (--changes): лише акти зі списку змін Ради r.json;
+# вручну (workflow_dispatch) — повна перевірка вибраних актів.
 on:
   workflow_dispatch:
     inputs:
       scope:
-        description: "all — усі акти реєстру, або mvp_group (sprint1, sprint2)"
+        description: "changes — лише акти зі списку змін Ради; all — усі акти реєстру; або mvp_group (sprint1, sprint2)"
         default: all
         required: true
   # Щоденно вночі за Києвом: 01:00 UTC = 03:00 взимку, 04:00 влітку (API: ≤ 60 запитів/хв).
@@ -26,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      SCOPE: ${{ inputs.scope || 'all' }}
+      SCOPE: ${{ inputs.scope || 'changes' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -47,7 +49,11 @@ jobs:
       - name: Перевірка редакцій
         id: check
         run: |
-          if [ "$SCOPE" = "all" ]; then ARGS="--all"; else ARGS="--group $SCOPE"; fi
+          case "$SCOPE" in
+            changes) ARGS="--changes" ;;
+            all) ARGS="--all" ;;
+            *) ARGS="--group $SCOPE" ;;
+          esac
           python -m src.updates $ARGS
 
       - name: Коміт журналу та індексу
