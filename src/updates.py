@@ -11,7 +11,9 @@
 Дата останньої перевірки для UI: last_checks() і check_caption(act_id).
 
 Запуск:
-    python -m src.updates --all
+    python -m src.updates --all                 # повна перевірка (T13)
+    python -m src.updates --changes --dry-run   # що оновив би список змін (T14a)
+    python -m src.updates --changes             # інкрементальне оновлення
 У GitHub Actions пише підсумок у $GITHUB_STEP_SUMMARY і список змінених актів
 у $GITHUB_OUTPUT (changed=A06,A13).
 """
@@ -21,8 +23,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -126,6 +130,174 @@ def check_updates(
     return res
 
 
+# ---------------------------------------------------------------- список змін Ради (T14a)
+
+
+CHANGES_URL = loader.OPENDATA_BASE + "/laws/main/r.json"
+CHANGES_CACHE = "r.json"
+CHANGES_META = "r.meta.json"
+_NREG_RE = re.compile(rf"^{loader._NREG}$")
+
+
+@dataclass
+class ChangesList:
+    nregs: set[str]
+    last_modified: str | None
+    from_cache: bool  # 304 Not Modified — список не змінився з минулого запуску
+    origin: str = "network"  # network | file
+
+
+def fetch_changes(source: OpenDataSource, raw_dir: Path = RAW_DIR, url: str = CHANGES_URL) -> ChangesList:
+    """Один запит за списком змінених документів: User-Agent OpenData, пауза й повтори на 403/429
+    (OpenDataSource._request), If-Modified-Since з кешу data/raw/r.json. HTML замість JSON — помилка."""
+    raw_dir = Path(raw_dir)
+    cache, meta_path = raw_dir / CHANGES_CACHE, raw_dir / CHANGES_META
+    prev = loader._read_json(meta_path) or {}
+    ims = prev.get("last_modified") if cache.exists() else None
+    resp = source._request(url, ims)
+    if resp.status_code == 304:
+        data = loader._read_json(cache)
+        if data is None:
+            raise loader.SkipAct(f"{url}: 304, але кеш {cache.name} не читається")
+        return ChangesList(changed_nregs(data), ims, True)
+
+    ctype = resp.headers.get("Content-Type", "")
+    if "html" in ctype.lower():
+        raise loader.MaintenanceError(f"{url}: замість JSON прийшов HTML ({ctype})")
+    body = loader._decode(resp.content, ctype)
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as e:
+        raise loader.MaintenanceError(f"{url}: відповідь не є JSON") from e
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    cache.write_text(body, encoding="utf-8")
+    lm = resp.headers.get("Last-Modified")
+    meta_path.write_text(json.dumps({"last_modified": lm}, ensure_ascii=False), encoding="utf-8")
+    return ChangesList(changed_nregs(data), lm, False)
+
+
+def load_changes_file(path: Path) -> ChangesList:
+    """Локальний r.json (тести, повторний розбір без мережі)."""
+    return ChangesList(changed_nregs(json.loads(Path(path).read_text(encoding="utf-8"))), None, False, "file")
+
+
+def changed_nregs(data: Any) -> set[str]:
+    """nreg документів зі списку змін: {"cnt", "list": [{"nreg": "v0309874-18", "poddat": …}, …]}.
+
+    Якщо структура інша (портал у тестовій експлуатації), — усі рядкові значення за шаблоном
+    номера документа Ради; зайві збіги не шкодять, далі список перетинається з nreg реєстру.
+    """
+    if isinstance(data, dict) and isinstance(data.get("list"), list):
+        return {
+            str(e["nreg"]).strip()
+            for e in data["list"]
+            if isinstance(e, dict) and str(e.get("nreg") or "").strip()
+        }
+    log.warning("r.json: немає масиву list — шукаю nreg у всіх полях")
+    found: set[str] = set()
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str) and _NREG_RE.match(item.strip()):
+            found.add(item.strip())
+    return found
+
+
+@dataclass
+class ChangesPlan:
+    to_update: list[Act]  # source=opendata, уже в журналі, nreg у списку змін
+    unlisted: list[Act]  # source=opendata, уже в журналі, у списку змін немає
+    not_opendata: list[Act]  # local тощо — список змін Ради їх не стосується
+    not_loaded: list[Act] = field(default_factory=list)  # ще жодного разу не завантажені
+
+
+def plan_changes(acts: list[Act], nregs: set[str], journal: Mapping[str, Any] | None = None) -> ChangesPlan:
+    """Інкрементальне оновлення стосується лише вже завантажених актів (є в журналі):
+    перше завантаження — python -m src.loader (або src.updates --group/--all)."""
+    plan = ChangesPlan([], [], [])
+    for act in acts:
+        if act.source != "opendata":
+            plan.not_opendata.append(act)
+        elif journal is not None and act.id not in journal:
+            plan.not_loaded.append(act)
+        elif act.nreg in nregs:
+            plan.to_update.append(act)
+        else:
+            plan.unlisted.append(act)
+    return plan
+
+
+def record_unlisted(
+    acts: list[Act], redactions_csv: Path = REDACTIONS_CSV, now: Callable[[], datetime] = loader._kyiv_now
+) -> list[str]:
+    """Акти, яких немає в списку змін: рядок журналу з тими ж редакцією й хешем, новою датою
+    перевірки і changed=false (без запитів). Акти без попереднього запису — пропускаються."""
+    last = loader._last_rows(Path(redactions_csv))
+    stamp = now().astimezone(KYIV).isoformat(timespec="seconds")
+    recorded = []
+    for act in acts:
+        prev = last.get(act.id)
+        if not prev:
+            log.warning("%s: немає в журналі — спершу повна перевірка (python -m src.updates --all)", act.id)
+            continue
+        loader._append_redaction(Path(redactions_csv), {**prev, "checked_at": stamp, "changed": "false"})
+        recorded.append(act.id)
+    return recorded
+
+
+def render_plan(plan: ChangesPlan, changes: ChangesList, journal: Mapping[str, Mapping[str, str]]) -> str:
+    def line(a: Act) -> str:
+        prev = journal.get(a.id) or {}
+        return f"  {a.id} {a.nreg} (у журналі: редакція {prev.get('redaction_date') or '—'})"
+
+    if changes.origin == "file":
+        src = "локальний файл"
+    elif changes.from_cache:
+        src = "кеш, 304 Not Modified"
+    else:
+        src = f"Last-Modified {changes.last_modified or '—'}"
+    out = [f"Список змін Ради: {len(changes.nregs)} документів ({src})."]
+    out.append(f"Було б оновлено (loader → chunker → index --act): {len(plan.to_update)}")
+    out += [line(a) for a in plan.to_update] or ["  —"]
+    out.append(f"Без змін за списком (лише дата перевірки в журналі): {len(plan.unlisted)}")
+    out += [line(a) for a in plan.unlisted] or ["  —"]
+    if plan.not_opendata:
+        out.append("Не opendata, список змін не стосується: " + ", ".join(a.id for a in plan.not_opendata))
+    if plan.not_loaded:
+        listed = [a.id + ("*" if a.nreg in changes.nregs else "") for a in plan.not_loaded]
+        out.append("Ще не завантажені, пропущено (* — є у списку змін): " + ", ".join(listed))
+    return "\n".join(out)
+
+
+def update_from_changes(
+    changes: ChangesList,
+    source: Source | Mapping[str, Source],
+    acts: list[Act],
+    registry_rows: dict[str, dict[str, str]],
+    dry_run: bool = False,
+    raw_dir: Path = RAW_DIR,
+    redactions_csv: Path = REDACTIONS_CSV,
+    chunks_dir: Path = chunker.CHUNKS_DIR,
+    reindex: Callable[[list[str]], Any] | None = None,
+    now: Callable[[], datetime] = loader._kyiv_now,
+) -> tuple[ChangesPlan, UpdateResult | None]:
+    """Лише акти зі списку змін: loader → chunker (якщо змінились дата редакції чи хеш) → reindex_act.
+    dry_run — нічого не завантажує й не пише."""
+    plan = plan_changes(acts, changes.nregs, loader._last_rows(Path(redactions_csv)))
+    if dry_run:
+        return plan, None
+    res = check_updates(
+        source, plan.to_update, registry_rows, raw_dir=raw_dir, redactions_csv=redactions_csv,
+        chunks_dir=chunks_dir, reindex=reindex, now=now,
+    )
+    record_unlisted(plan.unlisted, redactions_csv, now)
+    return plan, res
+
+
 # ---------------------------------------------------------------- звіт для GitHub Actions
 
 
@@ -206,17 +378,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--source", choices=loader.SOURCE_NAMES, default=None,
                    help="перевизначити джерело для всіх актів (типово — колонка source реєстру)")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--group", default="sprint1", help="mvp_group з реєстру (типово sprint1)")
+    g.add_argument("--group", default=None,
+                   help="mvp_group з реєстру (типово sprint1; з --changes — усі акти)")
     g.add_argument("--all", action="store_true", help="усі акти реєстру")
+    p.add_argument("--changes", action="store_true",
+                   help="інкрементально: лише акти зі списку змін Ради (r.json)")
+    p.add_argument("--dry-run", action="store_true", help="з --changes: лише показати, що було б оновлено")
+    p.add_argument("--changes-file", type=Path, help="з --changes: локальний r.json замість запиту")
     p.add_argument("--registry-dir", type=Path, default=REGISTRY_DIR)
     p.add_argument("--raw-dir", type=Path, default=RAW_DIR)
     p.add_argument("--redactions", type=Path, default=REDACTIONS_CSV)
     p.add_argument("--chunks-dir", type=Path, default=chunker.CHUNKS_DIR)
     p.add_argument("--no-reindex", action="store_true", help="не викликати src.index.reindex")
     args = p.parse_args(argv)
+    if (args.dry_run or args.changes_file) and not args.changes:
+        p.error("--dry-run і --changes-file — лише разом з --changes")
 
     loader._setup_logging(LOG_FILE)
-    acts = select_acts(load_registry(args.registry_dir), group=args.group, all_acts=args.all)
+    all_acts = args.all or (args.changes and args.group is None)
+    acts = select_acts(load_registry(args.registry_dir), group=args.group or "sprint1", all_acts=all_acts)
     if not acts:
         log.error("У реєстрі немає актів для вибору (--group %s)", args.group)
         return 1
@@ -225,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         "opendata": OpenDataSource(raw_dir=args.raw_dir),
         "local": LocalFileSource(raw_dir=args.raw_dir),
     }
+    if args.changes:
+        return run_changes(args, acts, sources)
 
     res = check_updates(
         sources, acts, chunker.load_registry_rows(args.registry_dir),
@@ -235,6 +417,32 @@ def main(argv: list[str] | None = None) -> int:
     log.info("Готово: перевірено %d, змінено %s, пропущено %s",
              len(res.checked), res.changed or "—", res.skipped or "—")
     return 0 if res.checked or not acts else 1
+
+
+def run_changes(args: argparse.Namespace, acts: list[Act], sources: dict[str, Source]) -> int:
+    try:
+        changes = (
+            load_changes_file(args.changes_file) if args.changes_file
+            else fetch_changes(sources["opendata"], args.raw_dir)
+        )
+    except loader.SkipAct as e:
+        log.error("Список змін не отримано: %s", e)
+        return 1
+    plan, res = update_from_changes(
+        changes, sources, acts, chunker.load_registry_rows(args.registry_dir),
+        dry_run=args.dry_run, raw_dir=args.raw_dir, redactions_csv=args.redactions,
+        chunks_dir=args.chunks_dir,
+        reindex=None if (args.no_reindex or args.dry_run) else find_reindex(args.chunks_dir),
+    )
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print(("[dry-run] " if args.dry_run else "") + render_plan(plan, changes, last_checks(args.redactions)))
+    if res is not None:
+        write_github_outputs(res)
+        log.info("Готово: оновлено %s, змінено %s, пропущено %s",
+                 res.checked or "—", res.changed or "—", res.skipped or "—")
+        return 1 if res.skipped and not res.checked else 0
+    return 0
 
 
 if __name__ == "__main__":
