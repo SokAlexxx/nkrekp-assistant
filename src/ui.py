@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from src import index, rag
+from src.chunker import CHUNKS_DIR
 from src.index import Role
+from src.chunker import load_registry_rows
 from src.loader import REGISTRY_DIR
 
 NO_ROLE = "Без ролі — усі акти бази"
@@ -38,6 +42,71 @@ def get_api_key(secrets: Any = None, env_file: Path | None = None) -> str | None
     if not key:
         return None
     return str(key).strip() or None
+
+
+# ---------------------------------------------------------------- індекс
+
+
+FINGERPRINT_FILE = "chunks.sha256"
+
+
+# Які акти індексуються в застосунку: mvp_group з реєстру через кому, або «all».
+# Типово — лише акти спринту 1 (рішення PM 18.12.2026: на 23 актах Recall@5 падає з 72% до 44%).
+INDEX_GROUPS_ENV = "INDEX_GROUPS"
+DEFAULT_INDEX_GROUPS = "sprint1"
+
+
+def deploy_act_ids(groups: str | None = None, registry_dir: Path | None = None) -> set[str] | None:
+    """Акти для індексу застосунку за mvp_group з реєстру; None — усі акти."""
+    groups = (groups if groups is not None else os.environ.get(INDEX_GROUPS_ENV, DEFAULT_INDEX_GROUPS)).strip()
+    if not groups or groups.lower() == "all":
+        return None
+    wanted = {g.strip() for g in groups.split(",") if g.strip()}
+    rows = load_registry_rows(registry_dir or REGISTRY_DIR)
+    return {act_id for act_id, row in rows.items() if row.get("mvp_group") in wanted}
+
+
+def chunks_fingerprint(chunks_dir: Path | None = None, act_ids: set[str] | None = None) -> tuple[str, int]:
+    """(sha256 data/chunks/*.jsonl вибраних актів, кількість чанків) — щоб знати, чи індекс актуальний."""
+    h = hashlib.sha256()
+    count = 0
+    for path in sorted(Path(chunks_dir or CHUNKS_DIR).glob("*.jsonl")):
+        if act_ids is not None and path.stem not in act_ids:
+            continue
+        data = path.read_bytes()
+        h.update(path.name.encode() + b"\0" + data)
+        count += sum(1 for line in data.splitlines() if line.strip())
+    return h.hexdigest(), count
+
+
+def ensure_index(
+    client,
+    embed_model_factory: Callable[[], Any],
+    chunks_dir: Path | None = None,
+    index_dir: Path | None = None,
+    act_ids: set[str] | None = None,
+) -> int | None:
+    """Перебудовує індекс з data/chunks, якщо його немає (чистий клон на хостингу) або чанки змінились.
+
+    Повертає кількість проіндексованих чанків або None, якщо індекс уже актуальний.
+    """
+    chunks_dir = Path(chunks_dir or CHUNKS_DIR)
+    marker = Path(index_dir or index.INDEX_DIR) / FINGERPRINT_FILE
+    digest, count = chunks_fingerprint(chunks_dir, act_ids)
+    if count == 0:
+        raise FileNotFoundError(f"Немає чанків у {chunks_dir}: індекс не з чого будувати")
+    current = index.get_collection(client).count()
+    if current == count:
+        if not marker.exists():  # індекс зібрано вручну (python -m src.index --rebuild): приймаємо
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(digest, encoding="utf-8")
+            return None
+        if marker.read_text(encoding="utf-8").strip() == digest:
+            return None
+    total = index.rebuild(chunks_dir, client, embed_model_factory(), act_ids=act_ids)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(digest, encoding="utf-8")
+    return total
 
 
 # ---------------------------------------------------------------- ролі
