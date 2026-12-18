@@ -161,7 +161,7 @@ def app(monkeypatch, registry_dir):
     monkeypatch.setattr(index, "get_client", lambda *a, **k: "INDEX")
     monkeypatch.setattr(index, "get_embed_model", lambda: "EMB")
     monkeypatch.setattr(index, "get_collection", lambda client: fake_collection)
-    monkeypatch.setattr(ui, "ensure_index", lambda client, factory: None)
+    monkeypatch.setattr(ui, "ensure_index", lambda client, factory, act_ids=None: None)
     monkeypatch.setattr(ui, "REGISTRY_DIR", registry_dir)
     monkeypatch.setattr(rag, "answer", fake_answer)
     monkeypatch.setattr(rag, "get_client", lambda api_key: f"LLM:{api_key}")
@@ -252,11 +252,12 @@ def index_env(tmp_path, monkeypatch):
     state = {"count": 0, "rebuilds": 0, "factory_calls": 0}
     monkeypatch.setattr(index, "get_collection", lambda client: CountCollection(state["count"]))
 
-    def rebuild(chunks_dir, client, emb):
+    def rebuild(chunks_dir, client, emb, act_ids=None):
         assert emb == "EMB"
         state["rebuilds"] += 1
-        state["count"] = 3
-        return 3
+        state["act_ids"] = act_ids
+        state["count"] = 3 if act_ids is None else 2
+        return state["count"]
 
     monkeypatch.setattr(index, "rebuild", rebuild)
 
@@ -316,3 +317,54 @@ def test_requirements_torch_cpu_via_find_links():
     assert "--find-links https://download.pytorch.org/whl/cpu/torch/" in req
     assert not any(line.startswith("--extra-index-url") for line in req.splitlines())
     assert "+cpu" in req
+
+
+# ---------------------------------------------------------------- акти в індексі застосунку
+
+DEPLOY_REGISTRY = """id,title,market,activity,mvp_group,rada_url
+A01,Закон,усі,усі,sprint2,https://zakon.rada.gov.ua/laws/show/x
+A06,Порядок,усі,усі,sprint1,https://zakon.rada.gov.ua/laws/show/a
+A13,ЛУ трейдер,е/е,трейдер,sprint1,https://zakon.rada.gov.ua/laws/show/b
+G01,Закон газ,газ,усі,T14b,https://zakon.rada.gov.ua/laws/show/g
+"""
+
+
+@pytest.fixture
+def deploy_registry(tmp_path):
+    d = tmp_path / "deploy_registry"
+    d.mkdir()
+    (d / "acts.csv").write_text(DEPLOY_REGISTRY, encoding="utf-8")
+    return d
+
+
+def test_deploy_act_ids_default_sprint1(deploy_registry, monkeypatch):
+    monkeypatch.delenv(ui.INDEX_GROUPS_ENV, raising=False)
+    assert ui.deploy_act_ids(registry_dir=deploy_registry) == {"A06", "A13"}
+
+
+def test_deploy_act_ids_from_env_and_all(deploy_registry, monkeypatch):
+    monkeypatch.setenv(ui.INDEX_GROUPS_ENV, "sprint1, sprint2")
+    assert ui.deploy_act_ids(registry_dir=deploy_registry) == {"A01", "A06", "A13"}
+    assert ui.deploy_act_ids("all", deploy_registry) is None
+    assert ui.deploy_act_ids("", deploy_registry) is None
+
+
+def test_fingerprint_counts_only_selected_acts(index_env):
+    _, _, chunks, _ = index_env
+    assert ui.chunks_fingerprint(chunks)[1] == 3
+    assert ui.chunks_fingerprint(chunks, {"A01"})[1] == 2
+    assert ui.chunks_fingerprint(chunks, {"A01"})[0] != ui.chunks_fingerprint(chunks)[0]
+
+
+def test_ensure_index_passes_act_ids_and_ignores_other_acts(index_env):
+    state, _, chunks, index_dir = index_env
+    assert ui.ensure_index("CLIENT", lambda: "EMB", chunks, index_dir, act_ids={"A01"}) == 2
+    assert state["act_ids"] == {"A01"}
+    # зміна чанків акта поза індексом не викликає перебудови
+    (chunks / "A02.jsonl").write_text('{"chunk_id": "A02:1", "text": "інше"}\n', encoding="utf-8")
+    assert ui.ensure_index("CLIENT", lambda: "EMB", chunks, index_dir, act_ids={"A01"}) is None
+
+
+def test_app_indexes_deploy_acts():
+    src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+    assert "act_ids=ui.deploy_act_ids()" in src

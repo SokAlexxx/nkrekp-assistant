@@ -6,6 +6,7 @@
 Індекс Chroma (data/index/) і модель ембедінгів завантажуються один раз через st.cache_resource.
 На чистому клоні (Streamlit Community Cloud) індексу немає: він будується з data/chunks/*.jsonl
 при першому старті; так само — якщо чанки змінились.
+В індекс застосунку йдуть лише акти mvp_group зі змінної INDEX_GROUPS (типово sprint1; all — усі 23).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ def load_embed_model():
 @st.cache_resource(show_spinner="Будую індекс…")
 def load_index():
     client = index.get_client()
-    ui.ensure_index(client, load_embed_model)
+    ui.ensure_index(client, load_embed_model, act_ids=ui.deploy_act_ids())
     return client
 
 
