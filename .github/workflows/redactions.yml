@@ -57,6 +57,8 @@ jobs:
           git add data/redactions.csv
           # Індекс комітиться, лише якщо data/index/ не в .gitignore (рішення T7/T19).
           if [ -d data/index ] && ! git check-ignore -q data/index; then git add data/index; fi
+          # Чанки комітяться (T19): з них Streamlit Cloud перебудовує індекс при старті.
+          if [ -d data/chunks ]; then git add data/chunks; fi
           if git diff --cached --quiet; then
             echo "Змін для коміту немає"
           else

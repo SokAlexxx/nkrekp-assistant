@@ -161,6 +161,7 @@ def app(monkeypatch, registry_dir):
     monkeypatch.setattr(index, "get_client", lambda *a, **k: "INDEX")
     monkeypatch.setattr(index, "get_embed_model", lambda: "EMB")
     monkeypatch.setattr(index, "get_collection", lambda client: fake_collection)
+    monkeypatch.setattr(ui, "ensure_index", lambda client, factory: None)
     monkeypatch.setattr(ui, "REGISTRY_DIR", registry_dir)
     monkeypatch.setattr(rag, "answer", fake_answer)
     monkeypatch.setattr(rag, "get_client", lambda api_key: f"LLM:{api_key}")
@@ -229,3 +230,89 @@ def test_app_without_key(app, monkeypatch):
     assert not at.exception
     assert any("ANTHROPIC_API_KEY" in e.value for e in at.error)
     assert app == []
+
+
+# ---------------------------------------------------------------- індекс при першому старті (T19)
+
+
+class CountCollection:
+    def __init__(self, n):
+        self.n = n
+
+    def count(self):
+        return self.n
+
+
+@pytest.fixture
+def index_env(tmp_path, monkeypatch):
+    chunks = tmp_path / "chunks"
+    chunks.mkdir()
+    (chunks / "A01.jsonl").write_text('{"chunk_id": "A01:1"}\n{"chunk_id": "A01:2"}\n', encoding="utf-8")
+    (chunks / "A02.jsonl").write_text('{"chunk_id": "A02:1"}\n', encoding="utf-8")
+    state = {"count": 0, "rebuilds": 0, "factory_calls": 0}
+    monkeypatch.setattr(index, "get_collection", lambda client: CountCollection(state["count"]))
+
+    def rebuild(chunks_dir, client, emb):
+        assert emb == "EMB"
+        state["rebuilds"] += 1
+        state["count"] = 3
+        return 3
+
+    monkeypatch.setattr(index, "rebuild", rebuild)
+
+    def factory():
+        state["factory_calls"] += 1
+        return "EMB"
+
+    def ensure():
+        return ui.ensure_index("CLIENT", factory, chunks, tmp_path / "index")
+
+    return state, ensure, chunks, tmp_path / "index"
+
+
+def test_ensure_index_builds_on_clean_clone(index_env):
+    state, ensure, _, index_dir = index_env
+    assert ensure() == 3
+    assert state["rebuilds"] == 1 and (index_dir / ui.FINGERPRINT_FILE).exists()
+    assert ensure() is None  # другий старт: індекс актуальний, модель не потрібна
+    assert state["rebuilds"] == 1 and state["factory_calls"] == 1
+
+
+def test_ensure_index_rebuilds_when_chunks_change(index_env):
+    state, ensure, chunks, _ = index_env
+    ensure()
+    (chunks / "A02.jsonl").write_text('{"chunk_id": "A02:1", "text": "нова редакція"}\n', encoding="utf-8")
+    assert ensure() == 3  # кількість та сама, вміст інший
+    assert state["rebuilds"] == 2
+
+
+def test_ensure_index_accepts_manual_index_without_marker(index_env):
+    state, ensure, _, index_dir = index_env
+    state["count"] = 3  # зібрано вручну: python -m src.index --rebuild
+    assert ensure() is None and state["rebuilds"] == 0
+    assert (index_dir / ui.FINGERPRINT_FILE).exists()
+
+
+def test_ensure_index_without_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr(index, "get_collection", lambda client: CountCollection(0))
+    with pytest.raises(FileNotFoundError):
+        ui.ensure_index("C", lambda: "EMB", tmp_path / "немає", tmp_path / "index")
+
+
+def test_app_builds_index_with_spinner_text():
+    src = Path(APP).read_text(encoding="utf-8")
+    assert 'show_spinner="Будую індекс…"' in src and "ui.ensure_index(" in src
+
+
+def test_chunks_are_committed():
+    import subprocess
+
+    out = subprocess.run(["git", "check-ignore", "-q", "data/chunks/A06.jsonl"], cwd=ROOT)
+    assert out.returncode == 1  # не в .gitignore
+
+
+def test_requirements_torch_cpu_via_find_links():
+    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "--find-links https://download.pytorch.org/whl/cpu/torch/" in req
+    assert not any(line.startswith("--extra-index-url") for line in req.splitlines())
+    assert "+cpu" in req

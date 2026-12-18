@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from src import index, rag
+from src.chunker import CHUNKS_DIR
 from src.index import Role
 from src.loader import REGISTRY_DIR
 
@@ -38,6 +40,52 @@ def get_api_key(secrets: Any = None, env_file: Path | None = None) -> str | None
     if not key:
         return None
     return str(key).strip() or None
+
+
+# ---------------------------------------------------------------- індекс
+
+
+FINGERPRINT_FILE = "chunks.sha256"
+
+
+def chunks_fingerprint(chunks_dir: Path | None = None) -> tuple[str, int]:
+    """(sha256 усіх data/chunks/*.jsonl, кількість чанків) — щоб знати, чи індекс актуальний."""
+    h = hashlib.sha256()
+    count = 0
+    for path in sorted(Path(chunks_dir or CHUNKS_DIR).glob("*.jsonl")):
+        data = path.read_bytes()
+        h.update(path.name.encode() + b"\0" + data)
+        count += sum(1 for line in data.splitlines() if line.strip())
+    return h.hexdigest(), count
+
+
+def ensure_index(
+    client,
+    embed_model_factory: Callable[[], Any],
+    chunks_dir: Path | None = None,
+    index_dir: Path | None = None,
+) -> int | None:
+    """Перебудовує індекс з data/chunks, якщо його немає (чистий клон на хостингу) або чанки змінились.
+
+    Повертає кількість проіндексованих чанків або None, якщо індекс уже актуальний.
+    """
+    chunks_dir = Path(chunks_dir or CHUNKS_DIR)
+    marker = Path(index_dir or index.INDEX_DIR) / FINGERPRINT_FILE
+    digest, count = chunks_fingerprint(chunks_dir)
+    if count == 0:
+        raise FileNotFoundError(f"Немає чанків у {chunks_dir}: індекс не з чого будувати")
+    current = index.get_collection(client).count()
+    if current == count:
+        if not marker.exists():  # індекс зібрано вручну (python -m src.index --rebuild): приймаємо
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(digest, encoding="utf-8")
+            return None
+        if marker.read_text(encoding="utf-8").strip() == digest:
+            return None
+    total = index.rebuild(chunks_dir, client, embed_model_factory())
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(digest, encoding="utf-8")
+    return total
 
 
 # ---------------------------------------------------------------- ролі

@@ -4,6 +4,8 @@
 
 Ключ ANTHROPIC_API_KEY: локально — у файлі .env, на хостингу — у st.secrets.
 Індекс Chroma (data/index/) і модель ембедінгів завантажуються один раз через st.cache_resource.
+На чистому клоні (Streamlit Community Cloud) індексу немає: він будується з data/chunks/*.jsonl
+при першому старті; так само — якщо чанки змінились.
 """
 
 from __future__ import annotations
@@ -18,14 +20,16 @@ for noisy in ("httpx", "httpx2", "httpcore", "huggingface_hub", "sentence_transf
     logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-@st.cache_resource(show_spinner="Завантаження індексу актів…")
-def load_index():
-    return index.get_client()
-
-
 @st.cache_resource(show_spinner="Завантаження моделі ембедінгів…")
 def load_embed_model():
     return index.get_embed_model()
+
+
+@st.cache_resource(show_spinner="Будую індекс…")
+def load_index():
+    client = index.get_client()
+    ui.ensure_index(client, load_embed_model)
+    return client
 
 
 @st.cache_resource

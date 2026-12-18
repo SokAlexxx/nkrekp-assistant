@@ -1,5 +1,7 @@
 # CPU-збірка torch (без CUDA)
---extra-index-url https://download.pytorch.org/whl/cpu
+# --find-links, а не --extra-index-url: uv (Streamlit Community Cloud) інакше шукає всі пакети
+# спершу в індексі PyTorch і не знаходить там закріплених версій (напр. requests)
+--find-links https://download.pytorch.org/whl/cpu/torch/
 
 requests==2.34.2
 beautifulsoup4==4.15.0
