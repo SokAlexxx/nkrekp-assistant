@@ -234,8 +234,8 @@ def _add_chunks(collection, chunks: list[dict], embed_model) -> int:
     return len(nodes)
 
 
-def rebuild(chunks_dir: Path = CHUNKS_DIR, client=None, embed_model=None) -> int:
-    """Індекс з нуля з усіх data/chunks/*.jsonl."""
+def rebuild(chunks_dir: Path = CHUNKS_DIR, client=None, embed_model=None, act_ids=None) -> int:
+    """Індекс з нуля з data/chunks/*.jsonl; act_ids — лише ці акти (None — усі)."""
     client = client or get_client()
     embed_model = embed_model or get_embed_model()
     if COLLECTION in [getattr(c, "name", c) for c in client.list_collections()]:
@@ -243,6 +243,8 @@ def rebuild(chunks_dir: Path = CHUNKS_DIR, client=None, embed_model=None) -> int
     collection = get_collection(client)
     total = 0
     for path in sorted(Path(chunks_dir).glob("*.jsonl")):
+        if act_ids is not None and path.stem not in act_ids:
+            continue
         n = _add_chunks(collection, read_chunks(path), embed_model)
         log.info("%s: %d чанків", path.stem, n)
         total += n
